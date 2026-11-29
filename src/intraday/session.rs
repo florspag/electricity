@@ -266,7 +266,7 @@ impl SessionReport {
         );
         println!(
             "{:<6} {:>9} {:>10} {:>9} {:>11} {:>11} {:>11}",
-            "hour", "DA sold", "forecast", "actual", "ID bought", "imbalance", "no robot"
+            "hour", "DA sold", "forecast", "actual", "ID net buy", "imbalance", "no robot"
         );
         println!(
             "{:<6} {:>9} {:>10} {:>9} {:>11} {:>11} {:>11}",

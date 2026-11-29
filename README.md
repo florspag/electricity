@@ -14,7 +14,14 @@ cargo run --release -- day-ahead backtest
 cargo test
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design.
+## Documentation
+
+| Document | Read it for |
+| --- | --- |
+| [docs/MARKET_PRIMER.md](docs/MARKET_PRIMER.md) | The market concepts behind the code: day-ahead, intraday, gate closure, imbalance, order books, execution. Includes a worked example. |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How the robot is built: timeline, module map, event loop, each component, order lifecycle and failure handling (sequence diagrams), P&L formulas, simulation model, testing, path to production |
+| [docs/JOURNAL.md](docs/JOURNAL.md) | The audit journal: every event type, examples, invariants, replay and `jq` recipes |
+| [docs/DEMO.md](docs/DEMO.md) | A 10-minute guided walkthrough, with answers to the questions likely to come up |
 
 ## The intraday problem
 
@@ -119,7 +126,7 @@ src/
   dayahead/
     battery.rs, optimizer.rs, engine.rs, data.rs, strategy/
 docs/
-  ARCHITECTURE.md
+  MARKET_PRIMER.md, ARCHITECTURE.md, JOURNAL.md, DEMO.md
 ```
 
 ## Conventions
