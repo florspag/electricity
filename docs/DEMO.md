@@ -8,6 +8,17 @@ Build once before starting:
 cargo build --release
 ```
 
+## 0. Option: do the demo in the browser
+
+`./gui/build.sh serve`, then open <http://localhost:8080>. The browser screen tells the same story visually, and the CLI steps below still apply for the journal and replay:
+
+1. Let it play at 20–60 min/s on the **Portfolio** tab: the orange position converges to the blue forecast product by product, as the red gate frontier moves right.
+2. Open **Product 18:00**: the order book ladder shows the robot's resting order in yellow. The hedge chart shows the slow passive phase, then the catch-up in the last hour.
+3. At any time, press **Fat finger**: the next order is caught by the price collar and appears in Alerts. Press **Disconnect**, wait, then **Reconnect**: reconciliation appears in Alerts.
+4. Press **KILL SWITCH**: status turns red and the order flow stops. **Restart**, then **⏭ To end** opens the Settlement tab.
+
+Deep links for a quick start: `?at=17:25&tab=product&product=72&paused`, `?at=end`.
+
 ## 1. The problem (1 min)
 
 > A 100 MW wind farm sold its forecast in yesterday's day-ahead auction. Today the weather forecast changes every hour. Whatever gap is left at delivery is settled at the imbalance price, which is penalising. The robot's job is to close that gap on the continuous intraday market, product by product, before each gate closure.

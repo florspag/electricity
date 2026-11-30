@@ -23,6 +23,27 @@ cargo test
 | [docs/JOURNAL.md](docs/JOURNAL.md) | The audit journal: every event type, examples, invariants, replay and `jq` recipes |
 | [docs/DEMO.md](docs/DEMO.md) | A 10-minute guided walkthrough, with answers to the questions likely to come up |
 
+## Browser trading screen (WebAssembly)
+
+The same simulation also runs in the browser, compiled to WebAssembly with [egui](https://github.com/emilk/egui). It works like a live trading screen: the session plays minute by minute, and you act as the operator.
+
+```sh
+./gui/build.sh serve        # needs wasm-pack; then open http://localhost:8080
+```
+
+| Area | Shows |
+| --- | --- |
+| Top bar | Session clock, play/pause (Space), +1 min / +1 h, fast-forward, speed, and operator actions: **kill switch**, **fat finger**, **disconnect/reconnect** |
+| Left panel | Live P&L (day-ahead, intraday cash, mark-to-market), execution and safety counters, product picker, scenario settings (seed, capacity, penalty, lost-ack rate, scheduled failures) |
+| Portfolio tab | Day-ahead sold, latest forecast and current position for all 96 quarter-hours, the gate-closure frontier, intraday P&L over time |
+| Product tab | Live order book ladder with the robot's working order, position facts, mid price with the robot's fills, forecast vs position up to gate closure |
+| Settlement tab | After the last gate closure: imbalance with and without the robot per hour, final P&L |
+| Bottom panel | Event feed filtered by type (ops, orders, fills, market) and alerts |
+
+URL parameters open a given state directly, which is useful in a demo: `?at=17:25&tab=product&product=72&paused` or `?at=end`.
+
+Nothing is computed on a server. The scenario, exchange, market agents and robot all run inside the page, and given the same seed they produce exactly the same numbers as the CLI.
+
 ## The intraday problem
 
 A 100 MW wind farm sold its **day-ahead forecast** in the auction the day before delivery. Then the weather forecast changes every hour. If the farm does nothing, the gap between what it sold and what it actually produces is settled at the **imbalance price**, which is penalising: it buys missing energy above market and sells surplus below it.
@@ -125,6 +146,11 @@ src/
     replay.rs             rebuild P&L from the journal
   dayahead/
     battery.rs, optimizer.rs, engine.rs, data.rs, strategy/
+gui/                      browser trading screen (separate crate, wasm32)
+  src/app.rs              egui UI: panels, order book ladder, charts, operator actions
+  src/history.rs          time series and event feed recorded from the live session
+  web/index.html          page that loads the wasm bundle
+  build.sh                wasm-pack build (+ optional local server)
 docs/
   MARKET_PRIMER.md, ARCHITECTURE.md, JOURNAL.md, DEMO.md
 ```

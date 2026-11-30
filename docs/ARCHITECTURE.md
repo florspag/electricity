@@ -25,6 +25,7 @@ Contents
 13. [Design choices](#13-design-choices)
 14. [Path to production](#14-path-to-production)
 15. [Known simplifications](#15-known-simplifications)
+16. [Browser trading screen](#16-browser-trading-screen)
 
 ---
 
@@ -573,3 +574,45 @@ Run them with `cargo test`. All 41 tests take under a second in release mode.
 - The imbalance price is a simple dual-price model, not a real TSO's formula.
 - The day-ahead position is given; the day-ahead bid itself is not optimised.
 - The "no robot" benchmark ignores the robot's market impact.
+
+---
+
+## 16. Browser trading screen
+
+The `gui/` crate compiles the whole system to WebAssembly and puts an [egui](https://github.com/emilk/egui) trading screen on top of it.
+
+### Steppable session
+
+`session::Session` exposes the simulation loop one minute at a time:
+
+```text
+Session::new(cfg)          build scenario, exchange, agents, robot, journal
+session.step() -> bool     simulate one minute (settles after the last gate closure)
+session.now()              current simulated minute
+session.kill(reason)       operator actions, applied at the current minute
+session.inject_fat_finger()
+session.set_connected(bool)
+session.report()           final report once settled
+```
+
+`session::run()` is a thin wrapper that steps to the end, so the CLI, the tests and the GUI all exercise the same code path. Operator actions go through the same robot methods as scheduled failures, so they are journaled and handled identically.
+
+### GUI architecture
+
+```text
+requestAnimationFrame ──► TradingApp::ui()
+                            │
+                            ├─ advance(dt): speed × dt minutes → session.step() → History::record()
+                            │                                     (series per product, MtM, fills, log)
+                            └─ draw panels from Session (live state) + History (time series)
+```
+
+- **Immediate mode:** each frame redraws everything from the current state, so there is no UI state to keep in sync with the model.
+- **History** is the only extra state. It samples mid price, forecast and position for every open product each minute, plus intraday mark-to-market, and tails the journal for fills, alerts and the event feed. Its memory is bounded: about 96 × 1,935 points per series, and at most 500 log lines.
+- **Information discipline still holds:** charts show only what the robot knows. Actual production is hidden until you tick "Reveal actual production" or the session is settled.
+- **Determinism:** randomness comes only from seeded generators, without OS entropy (`rand` is built without `getrandom`). The browser therefore reproduces the CLI's numbers exactly for the same seed.
+
+### Build
+
+`wasm-pack build --target web` produces `gui/web/pkg/` (about 4 MB of wasm plus JS glue). `index.html` loads it and calls `WebHandle::start(canvas, location.search)`. The query string can fast-forward to a time and open a view (`?at=16:20&tab=product&product=72`).
+

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Intraday Robot</title>
+  <style>
+    html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #1b1b1b; }
+    canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+    #loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+               color: #ccc; font: 16px system-ui, sans-serif; }
+  </style>
+</head>
+<body>
+  <canvas id="app"></canvas>
+  <div id="loading">Loading the intraday robot (WebAssembly)…</div>
+  <script type="module">
+    import init, { WebHandle } from "./pkg/electricity_gui.js";
+    const loading = document.getElementById("loading");
+    try {
+      await init();
+      const handle = new WebHandle();
+      await handle.start(document.getElementById("app"), location.search);
+      window.robotHandle = handle;
+      loading.remove();
+    } catch (e) {
+      loading.textContent = "Failed to start: " + e;
+      console.error(e);
+    }
+  </script>
+</body>
+</html>

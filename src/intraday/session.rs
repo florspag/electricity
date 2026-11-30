@@ -3,7 +3,7 @@
 
 use super::agents::Agents;
 use super::exchange::Exchange;
-use super::journal::{Event, Journal};
+use super::journal::{Event, Journal, Record};
 use super::robot::risk::RiskLimits;
 use super::robot::strategy::HedgeConfig;
 use super::robot::{Robot, RobotConfig};
@@ -95,167 +95,263 @@ fn settle(actual_mw: f64, net_sold_mw: f64, long: f64, short: f64) -> (f64, f64)
     (imbalance, imbalance * price * QH_HOURS)
 }
 
-pub fn run(cfg: &SessionConfig) -> (SessionReport, Journal) {
-    let sc = Scenario::generate(cfg.scenario.clone());
-    let mut j = Journal::new(sc.session_open);
-    j.log(
-        0,
-        Event::SessionStart {
-            delivery_day: cfg.scenario.delivery_day.to_string(),
-            products: PRODUCTS,
-            capacity_mw: cfg.scenario.capacity_mw,
+/// One intraday session that can be advanced minute by minute (for a live
+/// GUI) or run to the end in one go (see [`run`]).
+pub struct Session {
+    cfg: SessionConfig,
+    pub sc: Scenario,
+    pub ex: Exchange,
+    agents: Agents,
+    pub robot: Robot,
+    pub journal: Journal,
+    next: Minute,
+    report: Option<SessionReport>,
+}
+
+impl Session {
+    pub fn new(cfg: SessionConfig) -> Self {
+        let sc = Scenario::generate(cfg.scenario.clone());
+        let mut journal = Journal::new(sc.session_open);
+        journal.log(
+            0,
+            Event::SessionStart {
+                delivery_day: cfg.scenario.delivery_day.to_string(),
+                products: PRODUCTS,
+                capacity_mw: cfg.scenario.capacity_mw,
+                seed: cfg.scenario.seed,
+            },
+        );
+        let mut ex = Exchange::new(PRODUCTS);
+        ex.add_member(ROBOT);
+        let agents = Agents::new(cfg.scenario.seed);
+        let robot_cfg = RobotConfig {
+            hedge: cfg.hedge.clone(),
+            risk: cfg.risk.clone(),
+            lost_ack_prob: cfg.failures.lost_ack_prob,
             seed: cfg.scenario.seed,
-        },
-    );
+        };
+        let robot = Robot::new(robot_cfg, &sc, &mut journal);
+        Self {
+            cfg,
+            sc,
+            ex,
+            agents,
+            robot,
+            journal,
+            next: 0,
+            report: None,
+        }
+    }
 
-    let mut ex = Exchange::new(PRODUCTS);
-    ex.add_member(ROBOT);
-    let mut agents = Agents::new(cfg.scenario.seed);
-    let robot_cfg = RobotConfig {
-        hedge: cfg.hedge.clone(),
-        risk: cfg.risk.clone(),
-        lost_ack_prob: cfg.failures.lost_ack_prob,
-        seed: cfg.scenario.seed,
-    };
-    let mut robot = Robot::new(robot_cfg, &sc, &mut j);
-    let f = &cfg.failures;
+    /// The next minute to be simulated (the current simulated time).
+    pub fn now(&self) -> Minute {
+        self.next.min(self.sc.end_minute())
+    }
 
-    for now in 0..=sc.end_minute() {
+    pub fn is_finished(&self) -> bool {
+        self.report.is_some()
+    }
+
+    /// Final report, available once the session is settled.
+    pub fn report(&self) -> Option<&SessionReport> {
+        self.report.as_ref()
+    }
+
+    /// Simulate one minute; after the last gate closure, settle. Returns false once finished.
+    pub fn step(&mut self) -> bool {
+        if self.report.is_some() {
+            return false;
+        }
+        let now = self.next;
+        if now > self.sc.end_minute() {
+            self.report = Some(self.settle());
+            return false;
+        }
+        let (sc, ex, j) = (&self.sc, &mut self.ex, &mut self.journal);
         for p in (0..PRODUCTS).filter(|&p| sc.gate_closure(p) == now) {
             ex.close_gate(p);
-            robot.on_gate_closure(now, p, &mut ex, &mut j);
+            self.robot.on_gate_closure(now, p, ex, j);
         }
-        agents.act(now, &mut ex, &sc);
+        self.agents.act(now, ex, sc);
+        let f = &self.cfg.failures;
         if let Some((down, up)) = f.disconnect {
-            if now == down {
+            if now == down && self.robot.is_connected() {
                 ex.disconnect(ROBOT);
-                robot.on_disconnect(now, &mut j);
+                self.robot.on_disconnect(now, j);
             }
-            if now == up {
+            if now == up && !self.robot.is_connected() {
                 ex.reconnect(ROBOT);
-                robot.on_reconnect(now, &mut ex, &mut j);
+                self.robot.on_reconnect(now, ex, j);
             }
         }
         if f.fat_finger_at == Some(now) {
-            robot.inject_fat_finger();
+            self.robot.inject_fat_finger();
         }
         if f.kill_at == Some(now) {
-            robot.kill(now, &mut ex, &mut j, "manual kill switch".into());
+            self.robot.kill(now, ex, j, "manual kill switch".into());
         }
-        robot.on_tick(now, &mut ex, &sc, &mut j);
+        self.robot.on_tick(now, ex, sc, j);
+        self.next += 1;
+        true
     }
 
-    // Delivery and imbalance settlement.
-    let end = sc.end_minute();
-    let mut hours = vec![HourRow::default(); 24];
-    let (mut imbalance_cash, mut no_robot_cash) = (0.0, 0.0);
-    let (mut abs_imb, mut abs_imb_no_robot) = (0.0, 0.0);
-    for p in 0..PRODUCTS {
-        let pos = robot.positions.products[p];
-        let (long, short) = (sc.imbalance_long[p], sc.imbalance_short[p]);
-        let actual = sc.actual_mw[p];
-        let (imb, cash) = settle(actual, mw(pos.net_sold()), long, short);
-        let (imb0, cash0) = settle(actual, mw(pos.da_sold), long, short);
-        imbalance_cash += cash;
-        no_robot_cash += cash0;
-        abs_imb += imb.abs() * QH_HOURS;
-        abs_imb_no_robot += imb0.abs() * QH_HOURS;
+    pub fn run_to_end(&mut self) {
+        while self.step() {}
+    }
+
+    /// Operator actions, applied at the current minute.
+    pub fn kill(&mut self, reason: &str) {
+        let now = self.now();
+        self.robot
+            .kill(now, &mut self.ex, &mut self.journal, reason.to_string());
+    }
+
+    pub fn inject_fat_finger(&mut self) {
+        self.robot.inject_fat_finger();
+    }
+
+    pub fn set_connected(&mut self, connected: bool) {
+        let now = self.now();
+        if connected && !self.robot.is_connected() {
+            self.ex.reconnect(ROBOT);
+            self.robot
+                .on_reconnect(now, &mut self.ex, &mut self.journal);
+        } else if !connected && self.robot.is_connected() {
+            self.ex.disconnect(ROBOT);
+            self.robot.on_disconnect(now, &mut self.journal);
+        }
+    }
+
+    pub fn into_parts(mut self) -> (SessionReport, Journal) {
+        self.run_to_end();
+        (self.report.take().unwrap(), self.journal)
+    }
+
+    /// Delivery and imbalance settlement.
+    fn settle(&mut self) -> SessionReport {
+        let (sc, robot, j) = (&self.sc, &self.robot, &mut self.journal);
+        let end = sc.end_minute();
+        let mut hours = vec![HourRow::default(); 24];
+        let (mut imbalance_cash, mut no_robot_cash) = (0.0, 0.0);
+        let (mut abs_imb, mut abs_imb_no_robot) = (0.0, 0.0);
+        for p in 0..PRODUCTS {
+            let pos = robot.positions.products[p];
+            let (long, short) = (sc.imbalance_long[p], sc.imbalance_short[p]);
+            let actual = sc.actual_mw[p];
+            let (imb, cash) = settle(actual, mw(pos.net_sold()), long, short);
+            let (imb0, cash0) = settle(actual, mw(pos.da_sold), long, short);
+            imbalance_cash += cash;
+            no_robot_cash += cash0;
+            abs_imb += imb.abs() * QH_HOURS;
+            abs_imb_no_robot += imb0.abs() * QH_HOURS;
+            j.log(
+                end,
+                Event::Settlement {
+                    product: p,
+                    actual_mw: actual,
+                    net_sold_mw: mw(pos.net_sold()),
+                    imbalance_mw: imb,
+                    long_price: long,
+                    short_price: short,
+                    cash,
+                },
+            );
+
+            let h = &mut hours[p / 4];
+            let final_fc = sc
+                .latest_forecast(sc.gate_closure(p))
+                .map_or(sc.da_forecast_mw[p], |(_, fc)| fc[p]);
+            h.da_sold_mwh += mw(pos.da_sold) * QH_HOURS;
+            h.final_forecast_mwh += final_fc * QH_HOURS;
+            h.actual_mwh += actual * QH_HOURS;
+            h.intraday_net_bought_mwh += mw(pos.bought - pos.sold) * QH_HOURS;
+            h.imbalance_mwh += imb * QH_HOURS;
+            h.imbalance_no_robot_mwh += imb0 * QH_HOURS;
+        }
+
+        let da_revenue = robot.positions.da_revenue();
+        let intraday_cash = robot.positions.intraday_cash();
+        let total = da_revenue + intraday_cash + imbalance_cash;
         j.log(
             end,
-            Event::Settlement {
-                product: p,
-                actual_mw: actual,
-                net_sold_mw: mw(pos.net_sold()),
-                imbalance_mw: imb,
-                long_price: long,
-                short_price: short,
-                cash,
+            Event::SessionEnd {
+                da_revenue,
+                intraday_cash,
+                imbalance_cash,
+                total_pnl: total,
             },
         );
 
-        let h = &mut hours[p / 4];
-        let final_fc = sc
-            .latest_forecast(sc.gate_closure(p))
-            .map_or(sc.da_forecast_mw[p], |(_, fc)| fc[p]);
-        h.da_sold_mwh += mw(pos.da_sold) * QH_HOURS;
-        h.final_forecast_mwh += final_fc * QH_HOURS;
-        h.actual_mwh += actual * QH_HOURS;
-        h.intraday_net_bought_mwh += mw(pos.bought - pos.sold) * QH_HOURS;
-        h.imbalance_mwh += imb * QH_HOURS;
-        h.imbalance_no_robot_mwh += imb0 * QH_HOURS;
-    }
-
-    let da_revenue = robot.positions.da_revenue();
-    let intraday_cash = robot.positions.intraday_cash();
-    let total = da_revenue + intraday_cash + imbalance_cash;
-    j.log(
-        end,
-        Event::SessionEnd {
+        let qty = |side| {
+            robot
+                .positions
+                .products
+                .iter()
+                .map(|p| mw(if side == Side::Buy { p.bought } else { p.sold }))
+                .sum::<f64>()
+                * QH_HOURS
+        };
+        let stats = robot.gateway.stats;
+        SessionReport {
+            delivery_day: self.cfg.scenario.delivery_day.to_string(),
             da_revenue,
             intraday_cash,
             imbalance_cash,
-            total_pnl: total,
-        },
-    );
+            total,
+            no_robot_imbalance_cash: no_robot_cash,
+            no_robot_total: da_revenue + no_robot_cash,
+            abs_imbalance_mwh: abs_imb,
+            abs_imbalance_no_robot_mwh: abs_imb_no_robot,
+            bought_mwh: qty(Side::Buy),
+            sold_mwh: qty(Side::Sell),
+            orders_sent: stats.sent,
+            robot_fills: self.ex.executions(ROBOT).len(),
+            market_trades: self.ex.tape().len(),
+            ack_timeouts: stats.ack_timeouts,
+            acks_recovered: stats.recovered,
+            risk_rejects: robot.risk.rejects,
+            exchange_rejects: stats.rejected,
+            kill_reason: robot.risk.kill_reason().map(str::to_string),
+            alerts: j.records().iter().filter_map(alert_text).collect(),
+            hours,
+        }
+    }
+}
 
-    let qty = |side| {
-        robot
-            .positions
-            .products
-            .iter()
-            .map(|p| mw(if side == Side::Buy { p.bought } else { p.sold }))
-            .sum::<f64>()
-            * QH_HOURS
-    };
-    let stats = robot.gateway.stats;
-    let report = SessionReport {
-        delivery_day: cfg.scenario.delivery_day.to_string(),
-        da_revenue,
-        intraday_cash,
-        imbalance_cash,
-        total,
-        no_robot_imbalance_cash: no_robot_cash,
-        no_robot_total: da_revenue + no_robot_cash,
-        abs_imbalance_mwh: abs_imb,
-        abs_imbalance_no_robot_mwh: abs_imb_no_robot,
-        bought_mwh: qty(Side::Buy),
-        sold_mwh: qty(Side::Sell),
-        orders_sent: stats.sent,
-        robot_fills: ex.executions(ROBOT).len(),
-        market_trades: ex.tape().len(),
-        ack_timeouts: stats.ack_timeouts,
-        acks_recovered: stats.recovered,
-        risk_rejects: robot.risk.rejects,
-        exchange_rejects: stats.rejected,
-        kill_reason: robot.risk.kill_reason().map(str::to_string),
-        alerts: alerts(&j),
-        hours,
-    };
-    (report, j)
+pub fn run(cfg: &SessionConfig) -> (SessionReport, Journal) {
+    Session::new(cfg.clone()).into_parts()
 }
 
 /// Operational events a supervisor would want to see.
-fn alerts(j: &Journal) -> Vec<String> {
-    j.records()
-        .iter()
-        .filter_map(|r| {
-            let msg = match &r.event {
-                Event::Disconnected => "exchange session lost; orders cancelled by exchange".to_string(),
-                Event::Reconnected => "exchange session restored".to_string(),
-                Event::Reconciled { orders_closed, fills_recovered } => {
-                    format!("reconciled: {orders_closed} orders closed, {fills_recovered} lost fills recovered from drop copy")
-                }
-                Event::RiskRejected { product, side, price, qty_mw, check } => format!(
-                    "pre-trade reject {check:?}: {side:?} {qty_mw} MW @ {price:.2} on {}",
-                    product_label(*product)
-                ),
-                Event::OrderRejected { cl_ord_id, reason } => format!("exchange reject #{cl_ord_id}: {reason:?}"),
-                Event::KillSwitch { reason } => format!("KILL SWITCH: {reason}"),
-                _ => return None,
-            };
-            Some(format!("{}  {msg}", r.ts))
-        })
-        .collect()
+pub fn alert_text(r: &Record) -> Option<String> {
+    let msg = match &r.event {
+        Event::Disconnected => "exchange session lost; orders cancelled by exchange".to_string(),
+        Event::Reconnected => "exchange session restored".to_string(),
+        Event::Reconciled {
+            orders_closed,
+            fills_recovered,
+        } => {
+            format!(
+                "reconciled: {orders_closed} orders closed, {fills_recovered} lost fills recovered from drop copy"
+            )
+        }
+        Event::RiskRejected {
+            product,
+            side,
+            price,
+            qty_mw,
+            check,
+        } => format!(
+            "pre-trade reject {check:?}: {side:?} {qty_mw} MW @ {price:.2} on {}",
+            product_label(*product)
+        ),
+        Event::OrderRejected { cl_ord_id, reason } => {
+            format!("exchange reject #{cl_ord_id}: {reason:?}")
+        }
+        Event::KillSwitch { reason } => format!("KILL SWITCH: {reason}"),
+        _ => return None,
+    };
+    Some(format!("{}  {msg}", r.ts))
 }
 
 impl SessionReport {

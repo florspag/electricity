@@ -269,6 +269,15 @@ impl Robot {
         }
     }
 
+    pub fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    /// Latest production forecast the robot has seen, MW per product.
+    pub fn forecast(&self) -> &[f64] {
+        &self.forecast
+    }
+
     /// Failure injection: the next order is sent with a price ten times too large.
     pub fn inject_fat_finger(&mut self) {
         self.fat_finger_pending = true;
